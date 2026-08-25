@@ -1,0 +1,85 @@
+stages:
+  - check
+  - smoke
+
+backend-check:
+  stage: check
+  image: golang:1.22-alpine
+  variables:
+    GOPATH: "$CI_PROJECT_DIR/.go"
+    GOCACHE: "$CI_PROJECT_DIR/.cache/go-build"
+  cache:
+    key:
+      files:
+        - backend/go.sum
+    paths:
+      - .go/pkg/mod
+      - .cache/go-build
+  script:
+    - cd backend
+    - |
+      unformatted=$(gofmt -l cmd internal)
+      if [ -n "$unformatted" ]; then
+        echo "gofmt required for:"
+        echo "$unformatted"
+        exit 1
+      fi
+    - go test ./...
+    - go vet ./...
+    - go build ./...
+
+frontend-check:
+  stage: check
+  image: node:22-alpine
+  variables:
+    npm_config_cache: "$CI_PROJECT_DIR/frontend/.npm"
+  cache:
+    key:
+      files:
+        - frontend/package-lock.json
+    paths:
+      - frontend/.npm
+  script:
+    - cd frontend
+    - npm ci --no-audit --no-fund
+    - npm run typecheck
+    - npm run build
+
+compose-config:
+  stage: check
+  image: docker:27
+  before_script:
+    - docker compose version >/dev/null 2>&1 || apk add --no-cache docker-cli-compose
+  script:
+    - docker compose --env-file .env.example config --quiet
+
+# Concurrent-safe end-to-end gate. Each job gets its own compose project,
+# dynamic ports and fresh volumes (see scripts/validate.sh), so parallel
+# pipelines on a shared runner never interfere. Requires a runner that
+# allows privileged services (docker:dind).
+smoke:
+  stage: smoke
+  image: docker:27
+  services:
+    - docker:27-dind
+  variables:
+    DOCKER_HOST: tcp://docker:2376
+    DOCKER_TLS_VERIFY: "1"
+    DOCKER_TLS_CERTDIR: "/certs"
+    DOCKER_CERT_PATH: "$DOCKER_TLS_CERTDIR/client"
+    # Probe containers through the dind service host instead of localhost.
+    SMOKE_HOST: docker
+  before_script:
+    - apk add --no-cache bash curl jq
+    - docker compose version >/dev/null 2>&1 || apk add --no-cache docker-cli-compose
+    - |
+      for i in $(seq 1 30); do
+        docker info >/dev/null 2>&1 && break
+        sleep 2
+      done
+      docker info >/dev/null
+  script:
+    - ./scripts/validate.sh smoke
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
