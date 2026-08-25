@@ -67,6 +67,79 @@ docker compose down -v --remove-orphans
 | 数据 | PostgreSQL + Redis、MinIO |
 | 部署 | Docker Compose + Nginx |
 
+## 质量门禁
+
+项目提供三种验证模式，支持在 GitLab CI 中并发执行而不产生端口、卷或容器名冲突。
+
+```bash
+./scripts/validate.sh [check|smoke|all]
+```
+
+| 模式 | 覆盖内容 | 需要 Docker |
+|---|---|---|
+| `check` | 后端 `gofmt`、`go vet`、`go test -race`、`go build`；前端 `npm ci` 确定性安装、`typecheck`、`build`；`docker compose config` 配置校验 | 仅 compose config |
+| `smoke` | 使用独立 Compose 项目名、动态端口和全新命名卷启动完整栈，执行 RBAC、状态迁移阻断、乐观锁、资质关联阻断、核验决定权限和审计 request ID 等真实 API 断言 | 是 |
+| `all` | 先执行 `check`，通过后执行 `smoke`（默认模式） | 是 |
+
+### check 模式
+
+快速静态质量门，不启动服务：
+
+```bash
+./scripts/validate.sh check
+```
+
+单独运行各检查：
+
+```bash
+cd backend && gofmt -l cmd internal && go vet ./... && go test -race ./... && go build ./...
+cd ../frontend && npm ci --no-audit --no-fund && npm run typecheck && npm run build
+cd .. && docker compose config --quiet
+```
+
+### smoke 模式
+
+从空卷构建并启动全部服务，验证真实业务契约：
+
+```bash
+./scripts/validate.sh smoke
+```
+
+并发安全机制：
+
+- **独立项目名**：CI 中使用 `hwtc-smoke-ci<CI_JOB_ID>`，本地使用 `hwtc-smoke-local<时间戳><PID>`
+- **动态端口**：通过 Python 临时套接字自动分配空闲端口，避免作业间冲突
+- **全新卷**：每次运行创建独立命名卷，结束后删除
+- **精准清理**：`EXIT/INT/TERM/HUP` 陷阱仅清理本次项目名对应的容器和卷，不影响其他并行作业
+
+保留运行中的服务用于手动验收：
+
+```bash
+KEEP_RUNNING=1 ./scripts/validate.sh smoke
+```
+
+脚本结束时会打印本次的 backend/frontend URL 和手动清理命令。
+
+### GitLab CI
+
+`.gitlab-ci.yml` 定义两个阶段，可在合并请求和分支上并发运行：
+
+| Job | 阶段 | 内容 |
+|---|---|---|
+| `backend:check` | check | gofmt、vet、test -race、build |
+| `frontend:check` | check | npm ci、typecheck、build |
+| `compose:check` | check | docker compose config 校验 |
+| `smoke` | smoke | Docker-in-Docker 中执行 `validate.sh smoke`，自动清理本次资源 |
+
+Go 模块和 npm 依赖按 `go.sum`/`package-lock.json` 缓存。smoke job 使用 DinD，作业结束后在 `after_script` 中兜底清理。
+
+### 非 root 镜像
+
+后端和前端容器均以非 root 用户运行：
+
+- **后端**：`alpine:3.20` 中创建 `app` 用户，二进制入口以 `app` 运行
+- **前端**：`nginx:1.27-alpine` 中创建 `app` 用户，Nginx 监听 8080（非特权端口），临时文件和缓存目录位于 `/tmp`，以 `app` 用户运行
+
 ## 本地开发
 
 后端可使用 SQLite 开发模式，不需要先启动数据库：
@@ -86,15 +159,7 @@ npm install
 npm run dev
 ```
 
-质量检查：
-
-```bash
-cd backend && go test -race ./... && go vet ./... && go build ./...
-cd ../frontend && npm run typecheck && npm run build
-cd .. && docker compose config --quiet
-```
-
-也可以从项目根目录执行 `./scripts/validate.sh`。脚本会从空命名卷构建并启动全部服务，验证 RBAC、关联资质阻断、状态跳级阻断、乐观锁、核验决定和 request ID 审计，结束时关闭容器并删除本项目卷。设置 `KEEP_RUNNING=1` 可为内置 Browser 验收保留服务。
+质量检查与端到端验证参见上方 [质量门禁](#质量门禁)。
 
 ## 目录结构
 
@@ -124,6 +189,9 @@ cd .. && docker compose config --quiet
 │   ├── types/                      # 共享类型与枚举
 │   └── utils/                      # 格式化与状态工具
 ├── docker-compose.yml
+├── .gitlab-ci.yml                  # GitLab CI 质量门禁
+├── scripts/
+│   └── validate.sh                 # check/smoke/all 验证入口
 ├── runtime_smoke.json
 └── VALIDATION.md
 ```

@@ -1,0 +1,109 @@
+stages:
+  - check
+  - smoke
+
+variables:
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: "/certs"
+  GOFLAGS: "-mod=readonly"
+  GOPATH: "$CI_PROJECT_DIR/.go"
+  GOCACHE: "$CI_PROJECT_DIR/.go-cache"
+
+.go-cache: &go-cache
+  key:
+    files:
+      - backend/go.sum
+  paths:
+    - .go/pkg/mod/
+    - .go-cache/
+  policy: pull-push
+
+.npm-cache: &npm-cache
+  key:
+    files:
+      - frontend/package-lock.json
+  paths:
+    - frontend/node_modules/
+  policy: pull-push
+
+backend:check:
+  stage: check
+  image: golang:1.22-alpine
+  before_script:
+    - apk add --no-cache git gcc musl-dev
+  cache:
+    <<: *go-cache
+  script:
+    - cd backend
+    - test -z "$(gofmt -l cmd internal)"
+    - go vet ./...
+    - go test -race ./...
+    - CGO_ENABLED=0 go build -trimpath -o /tmp/hwtc-backend ./cmd/server
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH'
+
+frontend:check:
+  stage: check
+  image: node:22-alpine
+  cache:
+    <<: *npm-cache
+  script:
+    - cd frontend
+    - npm ci --no-audit --no-fund
+    - npm run typecheck
+    - npm run build
+  artifacts:
+    paths:
+      - frontend/dist/
+    expire_in: 1 hour
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH'
+
+compose:check:
+  stage: check
+  image: docker:27-cli
+  before_script:
+    - apk add --no-cache docker-cli-compose
+    - mkdir -p ~/.docker/cli-plugins
+    - ln -sf /usr/lib/docker/cli-plugins/docker-compose ~/.docker/cli-plugins/docker-compose
+  script:
+    - docker compose version
+    - docker compose config --quiet
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH'
+
+smoke:
+  stage: smoke
+  image: docker:27-cli
+  services:
+    - docker:27-dind
+  variables:
+    DOCKER_HOST: tcp://docker:2376
+    DOCKER_TLS_VERIFY: "1"
+    DOCKER_CERT_PATH: "/certs/client"
+  before_script:
+    - apk add --no-cache docker-cli-compose jq curl python3
+    - mkdir -p ~/.docker/cli-plugins
+    - ln -sf /usr/lib/docker/cli-plugins/docker-compose ~/.docker/cli-plugins/docker-compose
+    - docker compose version
+    - docker info
+  script:
+    - ./scripts/validate.sh smoke
+  after_script:
+    - docker ps -a --filter "name=hwtc-smoke-ci${CI_JOB_ID}" -q | xargs -r docker rm -f 2>/dev/null || true
+    - docker volume ls -q -f "name=hwtc-smoke-ci${CI_JOB_ID}_" | xargs -r docker volume rm -f 2>/dev/null || true
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_BRANCH =~ /^release\//'
+
+quality:gate:
+  stage: .post
+  script:
+    - echo "Quality gate passed: check and smoke stages succeeded"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH'
