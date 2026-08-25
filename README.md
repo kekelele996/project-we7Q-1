@@ -86,15 +86,35 @@ npm install
 npm run dev
 ```
 
-质量检查：
+质量门禁统一由 `./scripts/validate.sh` 提供，支持三种模式：
 
 ```bash
-cd backend && go test -race ./... && go vet ./... && go build ./...
-cd ../frontend && npm run typecheck && npm run build
-cd .. && docker compose config --quiet
+./scripts/validate.sh check   # 静态门禁：后端 gofmt/test/vet/build、前端 npm ci/typecheck/build、Compose 配置校验
+./scripts/validate.sh smoke   # 并发安全冒烟：独立项目、动态端口、全新卷，真实断言 RBAC/状态机/乐观锁/审计
+./scripts/validate.sh all     # 先 check 后 smoke（默认模式）
 ```
 
-也可以从项目根目录执行 `./scripts/validate.sh`。脚本会从空命名卷构建并启动全部服务，验证 RBAC、关联资质阻断、状态跳级阻断、乐观锁、核验决定和 request ID 审计，结束时关闭容器并删除本项目卷。设置 `KEEP_RUNNING=1` 可为内置 Browser 验收保留服务。
+smoke 模式每次运行使用独立 Compose 项目名（CI 中取自 `CI_JOB_ID`）、随机宿主端口与全新命名卷，与本地开发栈和其他并发任务完全隔离；失败或 Ctrl-C 仅清理本次运行的容器、网络、卷和构建镜像，不影响同机其他服务。设置 `KEEP_RUNNING=1` 可在成功后保留服务供内置 Browser 验收；`SMOKE_HOST` 指定 API 探测主机（默认 `127.0.0.1`，docker:dind 场景为 `docker`）。
+
+## GitLab CI
+
+`.gitlab-ci.yml` 将质量门禁固化为流水线，可直接并发运行：
+
+| Job | 阶段 | 内容 |
+|---|---|---|
+| `backend-check` | check | gofmt 检查、`go test`、`go vet`、`go build`（`golang:1.22-alpine`，缓存 Go module 与构建缓存） |
+| `frontend-check` | check | `npm ci` 确定性安装、typecheck、build（`node:22-alpine`，缓存 npm） |
+| `compose-config` | check | `docker compose config` 配置校验 |
+| `smoke` | smoke | docker:dind 中执行 `./scripts/validate.sh smoke`，真实启动全栈并断言 RBAC、状态机、乐观锁与审计（MR 与默认分支触发） |
+
+smoke job 使用 docker:dind（要求 runner 允许 privileged service），经 `SMOKE_HOST=docker` 探测动态端口；每个 job 独占项目名、端口与卷，共享 runner 上并发互不干扰。
+
+## 镜像安全
+
+应用镜像均以非 root 用户运行：
+
+- 后端：`alpine` 静态二进制，`USER app`。
+- 前端：`nginxinc/nginx-unprivileged:1.27-alpine`，容器内以 `nginx` 用户运行并监听 8080；宿主端口仍为 `18518`，对外契约不变。
 
 ## 目录结构
 
@@ -123,6 +143,9 @@ cd .. && docker compose config --quiet
 │   ├── stores/                     # 按实体拆分的状态仓库
 │   ├── types/                      # 共享类型与枚举
 │   └── utils/                      # 格式化与状态工具
+├── scripts/
+│   └── validate.sh               # check/smoke/all 质量门禁
+├── .gitlab-ci.yml                # GitLab CI 并发质量门禁
 ├── docker-compose.yml
 ├── runtime_smoke.json
 └── VALIDATION.md
