@@ -86,15 +86,44 @@ npm install
 npm run dev
 ```
 
-质量检查：
+质量门禁（从项目根目录执行，依赖 `docker`、`curl`、`jq`）：
 
 ```bash
-cd backend && go test -race ./... && go vet ./... && go build ./...
-cd ../frontend && npm run typecheck && npm run build
-cd .. && docker compose config --quiet
+./scripts/validate.sh check   # 静态门禁
+./scripts/validate.sh smoke   # 运行时门禁
+./scripts/validate.sh all     # 先 check 后 smoke（默认）
 ```
 
-也可以从项目根目录执行 `./scripts/validate.sh`。脚本会从空命名卷构建并启动全部服务，验证 RBAC、关联资质阻断、状态跳级阻断、乐观锁、核验决定和 request ID 审计，结束时关闭容器并删除本项目卷。设置 `KEEP_RUNNING=1` 可为内置 Browser 验收保留服务。
+| 模式 | 覆盖内容 |
+|---|---|
+| `check` | 后端 `gofmt` 格式检查、`go test`、`go vet`、`go build`；前端 `npm ci` 确定性安装、`typecheck`、生产构建；`docker compose config` 配置校验 |
+| `smoke` | 构建并启动完整 Compose 栈，验证 RBAC、关联资质阻断、状态跳级阻断、乐观锁、核验决定和 request ID 审计等真实断言 |
+| `all` | 依次执行 `check` 与 `smoke`，本地一键全量验收 |
+
+`smoke` 为并发安全设计，每次运行自动隔离：
+
+- **独立项目名**：使用 `hwtc-smoke-<时间戳>-<PID>-<随机数>`（CI 中为 `hwtc-smoke-ci-<CI_JOB_ID>`），容器、网络和命名卷均按项目名隔离，每次都是全新卷。
+- **动态端口**：只声明容器端口，由 Docker 分配临时宿主端口，再通过 `docker compose port` 发现，同一台机器上并发运行不会端口冲突。
+- **作用域清理**：失败、正常结束或被中断（Ctrl-C）时，仅 `down -v` 本次项目名对应的容器与卷，不影响其他运行或本地常驻栈；失败时自动打印最近 200 行容器日志。
+- **KEEP_RUNNING**：`KEEP_RUNNING=1 ./scripts/validate.sh smoke` 成功后保留服务用于内置 Browser 验收，脚本会输出本次访问地址和单独的清理命令。
+
+## GitLab CI 质量门禁
+
+仓库内置 [.gitlab-ci.yml](.gitlab-ci.yml)，推送分支或创建合并请求时自动执行：
+
+| 阶段 | 作业 | 内容 |
+|---|---|---|
+| `check` | `backend:check` | `golang:1.22-alpine` 中执行 gofmt、`go test`、`go vet`、`go build`（带 Go 缓存） |
+| `check` | `frontend:check` | `node:22-alpine` 中执行 `npm ci`、`typecheck`、生产构建（带 npm 缓存） |
+| `check` | `compose:check` | `docker compose config` 纯客户端校验 Compose 配置 |
+| `smoke` | `smoke` | Docker-in-Docker 中执行 `scripts/validate.sh smoke`，通过后流水线才允许合并 |
+
+`check` 阶段三个作业并行，任一失败则 `smoke` 阶段不会执行。smoke 作业使用 Docker-in-Docker：Compose 容器由 dind 守护进程启动，发布端口绑定在 dind 服务主机上，脚本会自动从 `DOCKER_HOST`（`tcp://docker:2375`）推导出服务访问主机名，作业容器通过该主机名访问前后端，因此 RBAC、状态迁移与审计断言在 CI 中真实执行；特殊 Runner 拓扑可用 `SMOKE_HOST` 显式覆盖。叠加脚本侧的项目名与临时端口隔离，每个作业拥有独立 dind 实例，多个流水线可在同一 Runner 上并发运行。
+
+## 容器安全
+
+- 后端镜像以非特权用户 `app` 运行（见 [backend/Dockerfile](backend/Dockerfile)）。
+- 前端镜像以内置非特权用户 `nginx` 运行，Nginx 监听非特权端口 8080，pid 与临时目录均位于 `/tmp`（见 [frontend/Dockerfile](frontend/Dockerfile)、[frontend/nginx.conf](frontend/nginx.conf)）。宿主端口仍为 18518，访问方式不变。
 
 ## 目录结构
 
@@ -123,6 +152,9 @@ cd .. && docker compose config --quiet
 │   ├── stores/                     # 按实体拆分的状态仓库
 │   ├── types/                      # 共享类型与枚举
 │   └── utils/                      # 格式化与状态工具
+├── scripts/
+│   └── validate.sh                 # 质量门禁：check / smoke / all 三种模式
+├── .gitlab-ci.yml                  # GitLab CI 质量门禁流水线
 ├── docker-compose.yml
 ├── runtime_smoke.json
 └── VALIDATION.md
@@ -145,9 +177,11 @@ cd .. && docker compose config --quiet
 | `DB_NAME/DB_USER/DB_PASSWORD` | 数据库名称与业务账号 |
 | `DB_ROOT_PASSWORD` | MySQL 管理员密码（PostgreSQL 项目保留统一模板字段） |
 | `JWT_SECRET` | JWT 签名密钥，生产环境必须替换 |
-| `FRONTEND_PORT/BACKEND_PORT/DB_PORT` | 宿主机端口映射 |
-| `REDIS_PORT` | Redis 宿主机端口 |
+| `FRONTEND_PUBLISH/BACKEND_PUBLISH/DB_PUBLISH/REDIS_PUBLISH` | `宿主端口:容器端口` 映射；设为裸容器端口（如 `BACKEND_PUBLISH=8080`）时由 Docker 分配临时宿主端口 |
+| `MINIO_PUBLISH/MINIO_CONSOLE_PUBLISH` | MinIO API 与 Console 的端口映射，规则同上 |
 | `MINIO_*` | 证据对象存储配置（启用 MinIO 的项目） |
+| `KEEP_RUNNING` | 设为 `1` 时 smoke 成功后保留容器，便于手动/Browser 验收 |
+| `SMOKE_HOST` | 覆盖 smoke 访问发布端口所用的主机名（默认本地 `127.0.0.1`，CI dind 下自动取 `DOCKER_HOST` 中的主机） |
 
 ## API 使用示例
 
