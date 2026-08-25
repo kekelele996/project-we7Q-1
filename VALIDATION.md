@@ -2,6 +2,30 @@
 
 验证日期：2026-08-22（Asia/Shanghai）
 
+## 可并发的质量门禁
+
+`scripts/validate.sh` 已改造为可在 GitLab CI 并发运行的质量门禁，支持 `check` / `smoke` / `all` 三种模式，本地实测：
+
+| 模式 | 命令 | 结果 |
+|---|---|---|
+| `check` | `./scripts/validate.sh check` | 通过：后端 `gofmt -l`/`go test`/`go vet`/`go build`，前端 `npm ci`/`typecheck`/`build`，`docker compose config --quiet` |
+| `smoke` | `./scripts/validate.sh smoke` | 通过：独立项目名 `hwtc-smoke-44153-...`、动态端口（backend 32772、frontend 32773）、全新卷，RBAC/状态机/审计断言全过，结束自动清理 |
+
+`smoke` 隔离机制：每次运行生成唯一 `COMPOSE_PROJECT_NAME`（CI 取 `CI_JOB_ID`），Docker 据此隔离容器、网络与命名卷；宿主端口设为 `0` 由 Docker 分配临时端口，脚本用 `docker compose port` 反查地址。清理由统一的 `EXIT` 陷阱负责，仅针对本次项目名执行 `docker compose down -v --remove-orphans`：失败立即退出并清理本次资源；`INT`/`TERM` 会中止脚本（不再继续后续断言）、清理本次资源并以非零码（130）退出；仅当成功且 `KEEP_RUNNING=1` 时保留服务并打印地址。
+
+失败与中断处理已回归验证（本次修复）：
+
+| 场景 | 期望 | 实测 |
+|---|---|---|
+| 成功 + 无 `KEEP_RUNNING` | 清理，exit 0 | 通过，`hwtc-smoke` 容器/卷过滤为空 |
+| 成功 + `KEEP_RUNNING=1` | 保留服务并打印地址，exit 0 | 通过 |
+| 失败（如健康探测超时） | 立即退出并清理本次 5 容器 + 3 卷 | 通过（含 `KEEP_RUNNING=1`：不再残留） |
+| 运行中收到 `TERM` | 中止脚本、清理本次资源、exit 130 | 通过，日志停在信号处，`hwtc-smoke` 过滤为空 |
+
+`.gitlab-ci.yml` 在 `gate` 阶段并行运行 `check` 与 `smoke` 两个 job（Docker-in-Docker），二者均绿方可通过。镜像非 root：后端 `USER app`，前端改用 `nginxinc/nginx-unprivileged:1.27-alpine` 监听 8080，Compose 与 nginx 配置同步更新。
+
+以上改造未改变任何业务契约：RBAC 矩阵、状态迁移规则、乐观锁、资质阻断与审计断言与原脚本完全一致。
+
 ## 静态检查与构建
 
 | 检查 | 结果 |

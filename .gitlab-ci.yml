@@ -1,0 +1,40 @@
+# GitLab CI quality gate for the hazardous-waste-transfer-compliance stack.
+# `check` and `smoke` run in parallel; both must pass for the pipeline to be green.
+
+stages:
+  - gate
+
+variables:
+  # dind endpoint; smoke reaches published ports through the `docker` host.
+  DOCKER_HOST: tcp://docker:2376
+  DOCKER_TLS_CERTDIR: "/certs"
+  DOCKER_CERT_PATH: "/certs/client"
+  DOCKER_TLS_VERIFY: "1"
+  DOCKER_HOST_ADDR: docker
+
+# Static gate: backend fmt/test/vet/build + frontend install/typecheck/build +
+# compose config. No Docker runtime, so it is cheap and safe to fan out.
+check:
+  stage: gate
+  image: docker:27-cli
+  services:
+    - docker:27-dind
+  before_script:
+    - apk add --no-cache go nodejs npm jq
+  script:
+    - ./scripts/validate.sh check
+
+# Runtime gate: isolated project name, dynamic ports, fresh volumes.
+# Concurrent smoke jobs never collide and only tear down their own resources.
+smoke:
+  stage: gate
+  image: docker:27-cli
+  services:
+    - docker:27-dind
+  before_script:
+    - apk add --no-cache curl jq
+  script:
+    - ./scripts/validate.sh smoke
+  after_script:
+    # Belt-and-suspenders cleanup scoped to this job only.
+    - COMPOSE_PROJECT_NAME="hwtc-smoke-${CI_JOB_ID}" docker compose down -v --remove-orphans || true

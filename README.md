@@ -94,7 +94,25 @@ cd ../frontend && npm run typecheck && npm run build
 cd .. && docker compose config --quiet
 ```
 
-也可以从项目根目录执行 `./scripts/validate.sh`。脚本会从空命名卷构建并启动全部服务，验证 RBAC、关联资质阻断、状态跳级阻断、乐观锁、核验决定和 request ID 审计，结束时关闭容器并删除本项目卷。设置 `KEEP_RUNNING=1` 可为内置 Browser 验收保留服务。
+也可以从项目根目录执行 `./scripts/validate.sh`，它是一个可在 GitLab CI 并发运行的质量门禁，支持三种模式：
+
+| 模式 | 内容 | 是否触碰 Docker 运行时 |
+|---|---|---|
+| `check` | 后端 `gofmt`/`test`/`vet`/`build`，前端 `npm ci`/`typecheck`/`build`，`docker compose config` | 否，纯静态，可任意并发 |
+| `smoke` | 用独立项目名、动态宿主端口、全新命名卷启动完整栈，执行 RBAC、状态机、乐观锁、资质阻断、request ID 审计等真实断言 | 是，但每次运行完全隔离 |
+| `all`（默认） | 先 `check` 后 `smoke` | 是 |
+
+`smoke` 通过为每次运行生成唯一的 `COMPOSE_PROJECT_NAME`（CI 下取 `CI_JOB_ID`）实现隔离：Docker 据此为容器、网络和卷加上专属前缀，宿主端口使用 `0` 由 Docker 分配临时端口，脚本再用 `docker compose port` 反查实际地址。清理由统一的 `EXIT` 陷阱负责，且只针对本次项目名执行 `docker compose down -v --remove-orphans`：失败会立即退出并清理本次资源；收到 `INT`/`TERM` 会中止脚本（不再继续执行后续断言）、清理本次资源并以非零码退出。仅当运行成功且设置 `KEEP_RUNNING=1` 时才保留服务并打印访问地址，供内置 Browser 验收。CI 中通过 `DOCKER_HOST_ADDR` 指定访问已发布端口的主机名（dind 下为 `docker`）。
+
+```bash
+./scripts/validate.sh check          # 静态门禁
+./scripts/validate.sh smoke          # 运行时门禁（隔离）
+KEEP_RUNNING=1 ./scripts/validate.sh smoke   # 保留服务供 Browser 验收
+```
+
+## 持续集成
+
+`.gitlab-ci.yml` 在单个 `gate` 阶段并行运行 `check` 与 `smoke` 两个 job，二者均通过流水线才为绿。`check` 仅需语言工具链，`smoke` 使用 Docker-in-Docker 启动隔离栈；由于项目名、端口、卷逐 job 隔离，多条流水线可安全并发。两个镜像均以非 root 运行——后端 `USER app`，前端使用 `nginxinc/nginx-unprivileged` 并监听 8080。
 
 ## 目录结构
 
@@ -124,6 +142,8 @@ cd .. && docker compose config --quiet
 │   ├── types/                      # 共享类型与枚举
 │   └── utils/                      # 格式化与状态工具
 ├── docker-compose.yml
+├── .gitlab-ci.yml                  # 并发 check / smoke 质量门禁
+├── scripts/validate.sh             # check / smoke / all 门禁脚本
 ├── runtime_smoke.json
 └── VALIDATION.md
 ```
