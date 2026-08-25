@@ -11,7 +11,7 @@ services:
       POSTGRES_USER: ${DB_USER}
       POSTGRES_PASSWORD: ${DB_PASSWORD}
     ports:
-      - "${DB_PORT:-20518}:5432"
+      - "${DB_PUBLISH:-20518:5432}"
     volumes:
       - db_data:/var/lib/postgresql/data
     healthcheck:
@@ -26,7 +26,7 @@ services:
     restart: unless-stopped
     command: redis-server --appendonly yes
     ports:
-      - "${REDIS_PORT:-21518}:6379"
+      - "${REDIS_PUBLISH:-21518:6379}"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -45,8 +45,8 @@ services:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
     ports:
-      - "${MINIO_PORT:-22518}:9000"
-      - "${MINIO_CONSOLE_PORT:-23518}:9001"
+      - "${MINIO_PUBLISH:-22518:9000}"
+      - "${MINIO_CONSOLE_PUBLISH:-23518:9001}"
     volumes:
       - minio_data:/data
     healthcheck:
@@ -75,7 +75,7 @@ services:
       MINIO_ACCESS_KEY: ${MINIO_ROOT_USER}
       MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
     ports:
-      - "${BACKEND_PORT:-19518}:8080"
+      - "${BACKEND_PUBLISH:-19518:8080}"
     depends_on:
       db:
         condition: service_healthy
@@ -97,12 +97,12 @@ services:
     container_name: ${COMPOSE_PROJECT_NAME:-hazardous-waste-transfer-compliance}-frontend
     restart: unless-stopped
     ports:
-      - "${FRONTEND_PORT:-18518}:80"
+      - "${FRONTEND_PUBLISH:-18518:8080}"
     depends_on:
       backend:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/"]
       interval: 5s
       timeout: 4s
       retries: 20

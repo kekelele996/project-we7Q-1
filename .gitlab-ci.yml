@@ -1,0 +1,84 @@
+# 质量门禁：check 阶段并行执行静态检查，全部通过后 smoke 阶段执行
+# 真实 Compose 运行时断言。smoke 使用独立项目名、临时端口和全新卷，
+# 可在同一 Runner 上并发运行；失败或中断只清理本次运行的资源。
+
+stages:
+  - check
+  - smoke
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+
+backend:check:
+  stage: check
+  image: golang:1.22-alpine
+  cache:
+    key:
+      files:
+        - backend/go.sum
+    paths:
+      - .cache/go-build
+      - .cache/go-mod
+  variables:
+    GOCACHE: $CI_PROJECT_DIR/.cache/go-build
+    GOMODCACHE: $CI_PROJECT_DIR/.cache/go-mod
+  script:
+    - cd backend
+    - |
+      unformatted=$(gofmt -l cmd internal)
+      if [ -n "$unformatted" ]; then
+        echo "$unformatted" >&2
+        echo "gofmt: files above are not formatted" >&2
+        exit 1
+      fi
+    - go test ./...
+    - go vet ./...
+    - go build ./...
+
+frontend:check:
+  stage: check
+  image: node:22-alpine
+  cache:
+    key:
+      files:
+        - frontend/package-lock.json
+    paths:
+      - frontend/.npm
+  script:
+    - cd frontend
+    - npm ci --no-audit --no-fund --cache .npm
+    - npm run typecheck
+    - npm run build
+
+compose:check:
+  stage: check
+  image: docker:27
+  script:
+    # config 为纯客户端校验，不需要 Docker daemon
+    - docker compose --env-file .env.example config --quiet
+
+smoke:
+  stage: smoke
+  image: docker:27
+  services:
+    # 固定 dind 内部网桥 MTU，避免 Runner 覆盖网络/NAT 环境下大包被丢弃
+    # （典型症状：镜像小层可拉取、npm ci/go mod 等大流传输中途 ECONNRESET）。
+    - name: docker:27-dind
+      alias: docker
+      command: ["--mtu=1400"]
+  variables:
+    DOCKER_TLS_CERTDIR: ""
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_DRIVER: overlay2
+    # Compose containers run inside the dind service; the smoke script derives
+    # this reachability host from DOCKER_HOST (alias "docker"). Set explicitly
+    # if your runner exposes dind under a different hostname.
+    SMOKE_HOST: docker
+  before_script:
+    - apk add --no-cache curl jq
+    - until docker info >/dev/null 2>&1; do echo "waiting for dind daemon..."; sleep 2; done
+  script:
+    - sh ./scripts/validate.sh smoke
+  interruptible: true
